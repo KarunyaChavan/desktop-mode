@@ -716,3 +716,69 @@ describe( 'a list whose content changed in another window', () => {
 		expect( heard.mock.calls ).toEqual( [ [ { topic: 'acme/saved', payload: { id: 7 } } ] ] );
 	} );
 } );
+
+describe( 'login and update watchers', () => {
+	type Handler = ( event: object, data?: object ) => void;
+
+	afterEach( () => {
+		vi.restoreAllMocks();
+	} );
+
+	/** Loads the bridge on a page whose jQuery events the test can trigger. */
+	function watchedFrame( hoistClaimed: boolean ) {
+		const f = frame( '', 'plugins.php?openstation_chromeless=1' );
+		const handlers: Array< [ string, Handler ] > = [];
+		const on = ( names: string, handler: Handler ) =>
+			names.split( ' ' ).forEach( ( name ) => handlers.push( [ name.split( '.' )[ 0 ], handler ] ) );
+
+		Object.assign( f.w, {
+			jQuery: () => ( { on } ),
+			// The page is its own top window here, so it stands in for the shell.
+			postMessage: f.w.parent.postMessage,
+			__openStationScreenMetaInstalled: hoistClaimed,
+		} );
+		f.load( 'src/chromeless-bridge.js' );
+		f.messages.length = 0;
+
+		const trigger = ( name: string, data?: object ) =>
+			handlers.filter( ( [ event ] ) => event === name ).forEach( ( [ , handler ] ) => handler( {}, data ) );
+		return { ...f, trigger };
+	}
+
+	// The bridge returns early in both cases.
+	describe.each( [
+		[ 'after the standalone bridge', true ],
+		[ 'on a page without screen meta', false ],
+	] )( '%s', ( _name, hoistClaimed ) => {
+		test( 'tell the shell once a queue is done, also when it ends with an install', () => {
+			const { w, messages, trigger } = watchedFrame( hoistClaimed );
+			const queue = [ {} ];
+			Object.assign( w, { wp: { updates: { queue } } } );
+
+			trigger( 'wp-plugin-update-success' );
+			expect( messages ).toEqual( [] );
+
+			queue.length = 0;
+			trigger( 'wp-plugin-install-success' );
+			expect( messages ).toEqual( [
+				{ type: 'os-updates-changed' },
+				expect.objectContaining( { type: 'os-broadcast', topic: 'os.plugin.changed' } ),
+			] );
+		} );
+
+		test( 'reload the window only once the login is back', () => {
+			// jsdom cannot navigate, and logs a reload as an error instead.
+			const reload = vi.spyOn( console, 'error' ).mockImplementation( () => undefined );
+			const { messages, trigger } = watchedFrame( hoistClaimed );
+
+			trigger( 'heartbeat-tick', { 'wp-auth-check': true } );
+			trigger( 'heartbeat-tick', { 'wp-auth-check': false } );
+			trigger( 'heartbeat-tick', { nonces_expired: true } );
+			expect( reload ).not.toHaveBeenCalled();
+
+			trigger( 'heartbeat-tick', { 'wp-auth-check': true } );
+			expect( messages ).toEqual( [ { type: 'os-reauth-detected' } ] );
+			expect( reload ).toHaveBeenCalledTimes( 1 );
+		} );
+	} );
+} );
